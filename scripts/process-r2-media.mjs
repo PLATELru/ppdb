@@ -107,7 +107,7 @@ export async function verifyMigrationInventory({ request, baseline, log = consol
   return { state: { version: 1, settingsVersion: baseline.settingsVersion, svgSettingsVersion: baseline.svgSettingsVersion, entries }, report };
 }
 
-export async function processR2Media({ request, verifyAll = false, seed, log = console.log } = {}) {
+export async function processR2Media({ request, verifyAll = false, skipUnreadableLogos = false, seed, log = console.log } = {}) {
   // Serialize this action with all other media jobs through workflow concurrency.
   let previous = seed;
   if (!previous) {
@@ -124,7 +124,7 @@ export async function processR2Media({ request, verifyAll = false, seed, log = c
   const sources = [...originals.values()].filter(file => thumbnailExtensions.has(path.extname(file.key).toLowerCase()) && !file.key.split("/").some(segment => segment.startsWith(".")));
   if (!sources.length) throw new Error("No logo originals found in R2 under media/logos/; publishing stopped.");
   const entries = {};
-  const summary = { originals: sources.length, generated: 0, reused: 0, verifiedOriginals: 0, verifiedThumbnails: 0 };
+  const summary = { originals: sources.length, generated: 0, reused: 0, verifiedOriginals: 0, verifiedThumbnails: 0, skippedLogos: [] };
   await mapConcurrent(sources, 4, async file => {
     const key = thumbnailKey(file.key);
     const old = previous.entries[file.key];
@@ -146,7 +146,17 @@ export async function processR2Media({ request, verifyAll = false, seed, log = c
       summary.reused++;
       return;
     }
-    const output = await createLogoThumbnail(source.bytes, file.key);
+    let output;
+    try {
+      output = await createLogoThumbnail(source.bytes, file.key);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const detail = `Cannot create thumbnail for ${JSON.stringify(file.key)}: ${message}`;
+      if (!skipUnreadableLogos || verifyAll || seed) throw new Error(detail, { cause: error });
+      summary.skippedLogos.push(file.key);
+      log(`Warning: ${detail}`);
+      return;
+    }
     const preview = await putVerified(request, key, output, { "content-type": "image/webp", "cache-control": "public, max-age=3600", "x-amz-meta-source-sha256": source.sha256 });
     entries[file.key] = { etag: source.etag, bytes: source.bytes.length, sha256: source.sha256, thumbnailEtag: preview.etag, thumbnailBytes: output.length, thumbnailSha256: preview.sha256 };
     summary.generated++;
@@ -157,6 +167,7 @@ export async function processR2Media({ request, verifyAll = false, seed, log = c
   if (seed || JSON.stringify(state) !== JSON.stringify(previous)) {
     await putVerified(request, stateKey, Buffer.from(JSON.stringify(state)), { "content-type": "application/json", "cache-control": "no-store" });
   }
+  summary.skippedLogos.sort();
   log(`R2_MEDIA_RESULT=${JSON.stringify(summary)}`);
   return { ...summary, manifestSha256: digest("sha256", JSON.stringify(state)) };
 }
@@ -166,7 +177,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     const request = createR2Client(r2Configuration());
     const at = process.argv.indexOf("--verify-migration");
     const migration = at === -1 ? null : await verifyMigrationInventory({ request, baseline: JSON.parse(await readFile(process.argv[at + 1], "utf8")) });
-    const summary = await processR2Media({ request, seed: migration?.state, verifyAll: process.argv.includes("--verify-all") });
+    const summary = await processR2Media({
+      request,
+      seed: migration?.state,
+      verifyAll: process.argv.includes("--verify-all"),
+      skipUnreadableLogos: process.argv.includes("--skip-unreadable-logos"),
+    });
     await mkdir("outputs", { recursive: true });
     await writeFile("outputs/r2-media-processing.json", `${JSON.stringify({ sourceCommit: process.env.GITHUB_SHA ?? null, migration: migration?.report ?? null, ...summary }, null, 2)}\n`);
   } catch (error) {

@@ -37,7 +37,7 @@ jobs:
           if [ -f data/r2-media-baseline.json ]; then
             npm run media:process -- --verify-migration data/r2-media-baseline.json
           else
-            npm run media:process
+            npm run media:process -- --skip-unreadable-logos
           fi
       - uses: actions/upload-artifact@v4
         with:

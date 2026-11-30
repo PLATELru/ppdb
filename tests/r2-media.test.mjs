@@ -110,10 +110,38 @@ test("invalid pagination, invalid image data and missing storage configuration f
   assert.throws(() => parseObjectListing("<Error>not a listing</Error>"), /invalid object listing/);
   await assert.rejects(listR2Objects(async () => new Response("<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>same</NextContinuationToken></ListBucketResult>"), "media/logos/"), /did not advance/);
   const r2 = archive(); r2.set("media/logos/a.png", "not an image");
-  await assert.rejects(processR2Media({ request: r2.request, log() {} }), /unsupported image format/);
+  await assert.rejects(processR2Media({ request: r2.request, log() {} }), /media\/logos\/a\.png.*unsupported image format/);
   assert.equal(r2.objects.has("_ppdb/logo-thumbnails.json"), false);
   assert.throws(() => r2Configuration({}), /Missing repository secrets/);
   const config = { R2_ACCOUNT_ID: "a".repeat(32), R2_BUCKET: "ppdb-media", R2_ACCESS_KEY_ID: "test", R2_SECRET_ACCESS_KEY: "test" };
   assert.equal(r2Configuration(config).endpoint, `https://${"a".repeat(32)}.r2.cloudflarestorage.com`);
   assert.throws(() => r2Configuration({ ...config, R2_ENDPOINT: "https://untrusted.example" }), /this account's HTTPS/);
+});
+
+test("Pages processing reports unreadable logos and retries them after replacement", async () => {
+  const r2 = archive();
+  const broken = "media/logos/broken.svg";
+  const existingPreview = "media/logo-thumbnails/logos/broken.svg.webp";
+  const good = "media/logos/good.svg";
+  r2.set(broken, svg("red"));
+  await processR2Media({ request: r2.request, log() {} });
+  const previousPreview = r2.objects.get(existingPreview).bytes;
+  r2.set(broken, "not an image");
+  r2.set(good, svg("blue"));
+
+  const messages = [];
+  const options = { request: r2.request, skipUnreadableLogos: true, log: message => messages.push(message) };
+  const result = await processR2Media(options);
+  assert.equal(result.generated, 1);
+  assert.deepEqual(result.skippedLogos, [broken]);
+  assert.ok(messages.some(message => message.startsWith("Warning:") && message.includes(broken)));
+  assert.deepEqual(r2.objects.get(existingPreview).bytes, previousPreview);
+  await assert.rejects(processR2Media({ ...options, verifyAll: true }), /media\/logos\/broken\.svg/);
+
+  r2.set(broken, svg("green"));
+  const repaired = await processR2Media(options);
+  assert.equal(repaired.generated, 1);
+  assert.equal(repaired.reused, 1);
+  assert.deepEqual(repaired.skippedLogos, []);
+  assert.notDeepEqual(r2.objects.get(existingPreview).bytes, previousPreview);
 });
